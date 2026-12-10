@@ -88,7 +88,7 @@ import org.testcontainers.images.builder.Transferable;
  * every scenario on each protocol in {@link #protocols()}, on each of {@link #envoyImages()}, with and without rate
  * limiting Envoy's requests. Record known deviations with {@link #knownDeviations()}.
  *
- * <p>Each test's control plane listens on a free port, so tests can run in parallel with JUnit's parallel execution.
+ * <p>Each test reserves its own ADS port, so tests can run in parallel with JUnit's parallel execution.
  * {@link #newControlPlane()} is then called concurrently.
  */
 public abstract class XdsConformanceTest {
@@ -500,8 +500,8 @@ public abstract class XdsConformanceTest {
         private final ConversationLogger conversations = new ConversationLogger();
         private @Nullable BindableService service;
         private @Nullable Server server;
-        /** The control plane's port, picked on the first start; 0 until then. */
-        private int adsPort;
+        /** The listener Envoy uses across all gRPC server restarts in this scenario. */
+        private @Nullable AdsPortForwarder adsForwarder;
         private @Nullable Checkpoint checkpoint;
 
         Harness(Supplier<ControlPlane> newControlPlane, String envoyImage, Protocol protocol, boolean rateLimitedAds, boolean allClusters) {
@@ -521,10 +521,23 @@ public abstract class XdsConformanceTest {
             return Preconditions.checkNotNull(checkpoint, "start() first");
         }
 
+        /** Releases Envoy, the gRPC server, the ADS listener and the control plane at the end of the scenario. */
         void stop() throws InterruptedException {
-            envoy.stop();
-            stopServer();
-            controlPlane.close();
+            try {
+                envoy.stop();
+            } finally {
+                try {
+                    stopServer();
+                } finally {
+                    try {
+                        if (adsForwarder != null) {
+                            adsForwarder.close();
+                        }
+                    } finally {
+                        controlPlane.close();
+                    }
+                }
+            }
         }
 
         /** Starting with no config, Envoy gets an answer for every type, then takes the first service. */
@@ -795,25 +808,30 @@ public abstract class XdsConformanceTest {
             }
         }
 
-        /** Start the control plane, then Envoy if it isn't running, so Envoy doesn't back off past its initial fetch timeout. */
+        /** Starts a fresh gRPC server behind the scenario's ADS port before starting Envoy or letting it reconnect. */
         private void start() throws IOException {
             if (service == null) {
                 service = controlPlane.service();
             }
-            server = ServerBuilder.forPort(adsPort).addService(service).intercept(conversations).build();
+            server = ServerBuilder.forPort(0).addService(service).intercept(conversations).build();
             server.start();
-            if (adsPort == 0) {
-                // A free port, kept for restarts: Envoy's bootstrap names it.
-                adsPort = server.getPort();
+            if (adsForwarder == null) {
+                adsForwarder = AdsPortForwarder.open();
+                int adsPort = adsForwarder.port();
                 org.testcontainers.Testcontainers.exposeHostPorts(adsPort);
                 envoy.withCopyToContainer(Transferable.of(bootstrap(protocol, rateLimitedAds, allClusters, adsPort)), "/envoy.yaml");
             }
+            adsForwarder.attach(server.getPort());
             if (!envoy.isRunning()) {
                 envoy.start();
             }
         }
 
+        /** Disconnects Envoy and stops the gRPC server, keeping the ADS port reserved for the next start. */
         private void stopServer() throws InterruptedException {
+            if (adsForwarder != null) {
+                adsForwarder.disconnect();
+            }
             if (server != null) {
                 server.shutdownNow();
                 server.awaitTermination();
